@@ -87,6 +87,11 @@ type ServerConfig[S any, I any] struct {
 	InboxSize int
 	// MaxPendingRequests bounds queued interactions per player; default 64.
 	MaxPendingRequests int
+	// MaxRequestDelay bounds how many ticks an interaction waits for the
+	// server to simulate the client tick it was issued at, so validation sees
+	// the state the client predicted; default 60, negative runs every
+	// request at the next tick.
+	MaxRequestDelay int
 	// BaselineHistory bounds sent snapshots retained per player as delta baselines; default 32.
 	BaselineHistory int
 	// ReconnectGrace is how long a disconnected player is kept for reconnection; default 30 s.
@@ -201,6 +206,7 @@ type inbound struct {
 
 type pendingRequest struct {
 	txn bool
+	due sim.Tick
 	req interaction.Request
 }
 
@@ -294,6 +300,9 @@ func NewServer[S any, I any](cfg ServerConfig[S, I]) (*Server[S, I], error) {
 	}
 	if cfg.MaxPendingRequests <= 0 {
 		cfg.MaxPendingRequests = 64
+	}
+	if cfg.MaxRequestDelay == 0 {
+		cfg.MaxRequestDelay = 60
 	}
 	if cfg.ReconnectGrace <= 0 {
 		cfg.ReconnectGrace = 30 * time.Second
@@ -772,7 +781,17 @@ func (s *Server[S, I]) queueRequest(p *serverPlayer[S, I], txn bool, id uint64, 
 		s.sendResult(p, txn, interaction.Result{RequestID: id, Status: interaction.StatusError, Tick: s.tick, Reason: "too many pending requests"})
 		return
 	}
-	p.pending = append(p.pending, pendingRequest{txn: txn, req: interaction.Request{ID: id, Player: p.id, World: sim.WorldID(w), Tick: sim.Tick(t), Kind: kind, Data: data}})
+	p.pending = append(p.pending, pendingRequest{txn: txn, due: s.requestDue(sim.Tick(t)), req: interaction.Request{ID: id, Player: p.id, World: sim.WorldID(w), Tick: sim.Tick(t), Kind: kind, Data: data}})
+}
+
+// requestDue returns the first tick at which a request issued at client tick
+// t may run: after the server has simulated t, bounded by MaxRequestDelay.
+func (s *Server[S, I]) requestDue(t sim.Tick) sim.Tick {
+	next := s.tick + 1
+	if s.cfg.MaxRequestDelay < 0 || t < next {
+		return next
+	}
+	return min(t+1, next+sim.Tick(s.cfg.MaxRequestDelay))
 }
 
 const maxKindLength = 64
@@ -914,14 +933,27 @@ func (s *Server[S, I]) spawnTo(p *serverPlayer[S, I], e *replication.Entity) boo
 	return true
 }
 
-// processRequests executes queued interactions at tick t and broadcasts the
-// resulting region patches.
+// processRequests executes the queued interactions that are due at tick t,
+// in arrival order, and broadcasts the resulting region patches. A request
+// waits while an earlier one from the same player is not due yet, and is
+// rejected when the player has left its world in the meantime.
 func (s *Server[S, I]) processRequests(t sim.Tick) {
 	for _, id := range s.playerIDs() {
 		p := s.players[id]
-		reqs := p.pending
-		p.pending = nil
+		n := 0
+		for n < len(p.pending) && p.pending[n].due <= t {
+			n++
+		}
+		if n == 0 {
+			continue
+		}
+		reqs := p.pending[:n:n]
+		p.pending = append([]pendingRequest(nil), p.pending[n:]...)
 		for _, pr := range reqs {
+			if p.world == nil || p.world.ID() != pr.req.World {
+				s.sendResult(p, pr.txn, interaction.Result{RequestID: pr.req.ID, Status: interaction.StatusRejected, Tick: t, Reason: "not in that world"})
+				continue
+			}
 			proc := s.inter
 			if pr.txn {
 				proc = s.txns
